@@ -55,9 +55,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("replayMarkers", 
     ),
   );
 
-  it.effect(
-    "imports legacy markers before activation and checkpoints before removing their files",
-    () =>
+  it.effect.each([
+    { action: "removes", checkpoint: "succeeds" },
+    { action: "keeps", checkpoint: "fails" },
+  ] as const)(
+    "imports legacy markers before activation and $action their files when the checkpoint $checkpoint",
+    ({ checkpoint }) =>
       Effect.gen(function* () {
         const secretStore = yield* ServerSecretStore.ServerSecretStore;
         const { secretsDir } = yield* ServerConfig.ServerConfig;
@@ -78,10 +81,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("replayMarkers", 
         yield* fileSystem.writeFile(path.join(secretsDir, pending), Uint8Array.of(1));
         const activation = yield* Deferred.make<void>();
         const pruned = yield* Deferred.make<void>();
+        let filesAtCheckpoint: string[] = [];
         yield* Layer.build(ReplayMarkers.layerMaintenance).pipe(
           Effect.provideService(ServerActivation, Deferred.await(activation)),
           Effect.provideService(ReplayMarkerStore.ReplayMarkerStore, {
             ...store,
+            checkpoint: Effect.gen(function* () {
+              filesAtCheckpoint = yield* fileSystem.readDirectory(secretsDir).pipe(Effect.orDie);
+              if (checkpoint === "fails") {
+                return yield* new ReplayMarkerStore.ReplayMarkerStoreError({
+                  operation: "checkpoint",
+                  cause: new Error("Database is busy"),
+                });
+              }
+              yield* store.checkpoint;
+            }),
             prune: store.prune.pipe(Effect.tap(() => Deferred.succeed(pruned, undefined))),
           }),
         );
@@ -91,8 +105,19 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("replayMarkers", 
         }
         const wal = path.join(secretsDir, "replay-markers.sqlite-wal");
         assert.isTrue((yield* fileSystem.stat(wal)).size > 0n);
+        assert.isEmpty(filesAtCheckpoint);
         yield* Deferred.succeed(activation, undefined);
         yield* Deferred.await(pruned);
+        assert.includeMembers(
+          filesAtCheckpoint,
+          markers.map((name) => `${name}.bin`),
+        );
+        if (checkpoint === "fails") {
+          for (const name of markers) {
+            assert.deepEqual(yield* secretStore.get(name), Option.some(Uint8Array.of(1)));
+          }
+          return;
+        }
         assert.equal((yield* fileSystem.stat(wal)).size, 0n);
         const remaining = (yield* fileSystem.readDirectory(secretsDir)).filter(
           (name) => !name.startsWith("replay-markers.sqlite"),
