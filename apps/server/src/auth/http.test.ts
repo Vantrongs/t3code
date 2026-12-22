@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -13,12 +15,14 @@ import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as Etag from "effect/http/Etag";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApi from "effect/http-api/HttpApi";
@@ -28,6 +32,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
+import { checkRequestDpopProof } from "./dpop.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
 import * as ReplayMarkerStore from "./ReplayMarkerStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
@@ -233,6 +238,41 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
       (environment) => Effect.promise(() => environment.dispose()),
     );
   }),
+);
+
+it.effect("distinguishes a replay from a failure to record a DPoP proof", () =>
+  Effect.gen(function* () {
+    const url = "http://127.0.0.1/api/auth/session";
+    const request = HttpServerRequest.fromWeb(new Request(url, { headers: { host: "127.0.0.1" } }));
+    const key = makeDpopKey();
+    const check = () =>
+      checkRequestDpopProof({
+        request,
+        proof: key.sign({ method: "GET", url, token: "", iat: 0 }),
+      });
+    const first = yield* check();
+    yield* first.consume;
+    expect(yield* first.consume.pipe(Effect.flip)).toMatchObject({
+      _tag: "ServerAuthInvalidCredentialError",
+      dpopFailureReason: "replay",
+    });
+
+    const { secretsDir } = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    using db = new NodeSqlite.DatabaseSync(path.join(secretsDir, "replay-markers.sqlite"));
+    db.exec("DROP TABLE replay_markers");
+    const next = yield* check();
+    expect((yield* next.consume.pipe(Effect.flip))._tag).toBe(
+      "ServerAuthDpopReplayStateRecordError",
+    );
+  }).pipe(
+    Effect.provide(
+      ReplayMarkerStore.layer.pipe(
+        Layer.provideMerge(ServerConfig.layerTest("/", { prefix: "t3-dpop-test-" })),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
 );
 
 it.effect("reports expired and revoked sessions on 401 without revealing unverified tokens", () =>
