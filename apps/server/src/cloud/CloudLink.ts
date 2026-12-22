@@ -59,6 +59,8 @@ import type * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpServer from "effect/http/HttpServer";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ReplayMarkerStore from "../auth/ReplayMarkerStore.ts";
+import { prefixes } from "../auth/replayMarkers.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -118,16 +120,6 @@ import {
 } from "./linkChecks.ts";
 import { desktopUpdateRestartPending, pendingUpdateHandoffExists } from "./updateHandoff.ts";
 
-const CLOUD_MINT_NONCE_PREFIX = "cloud-mint-nonce-";
-const CLOUD_MINT_JTI_PREFIX = "cloud-mint-jti-";
-const CLOUD_HEALTH_NONCE_PREFIX = "cloud-health-nonce-";
-const CLOUD_HEALTH_JTI_PREFIX = "cloud-health-jti-";
-export const CLOUD_REPLAY_MARKER_PREFIXES = [
-  CLOUD_MINT_NONCE_PREFIX,
-  CLOUD_MINT_JTI_PREFIX,
-  CLOUD_HEALTH_NONCE_PREFIX,
-  CLOUD_HEALTH_JTI_PREFIX,
-] as const;
 const MANAGED_ENDPOINT_PROVISION_REQUEST_TIMEOUT = Duration.minutes(2);
 const RELAY_CONFIG_FIELD_MESSAGES = {
   relayUrl: "Relay URL must be a secure absolute HTTPS URL.",
@@ -323,26 +315,6 @@ function bytesToString(bytes: Uint8Array): string {
 
 function stringToBytes(value: string): Uint8Array {
   return new TextEncoder().encode(value);
-}
-
-export function consumeCloudReplayGuards(input: {
-  readonly secrets: ServerSecretStore.ServerSecretStore["Service"];
-  readonly names: ReadonlyArray<string>;
-  readonly value: Uint8Array;
-}) {
-  return Effect.forEach(
-    input.names,
-    (name) =>
-      input.secrets.create(name, input.value).pipe(
-        Effect.as(true),
-        Effect.catchIf(ServerSecretStore.isSecretStoreError, (error) =>
-          ServerSecretStore.isSecretAlreadyExistsError(error)
-            ? Effect.succeed(false)
-            : Effect.fail(error),
-        ),
-      ),
-    { concurrency: input.names.length },
-  ).pipe(Effect.map((created) => created.every(Boolean)));
 }
 
 function validateCloudMintPublicKey(
@@ -551,6 +523,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
   readonly forgetAwarenessLink?: Effect.Effect<void>;
 }) {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const replayMarkers = yield* ReplayMarkerStore.ReplayMarkerStore;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const endpointRuntime = yield* ManagedEndpointRuntime.CloudManagedEndpointRuntime;
   const reachability = yield* ConnectReachability.ConnectReachability;
@@ -570,7 +543,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
   const path = yield* Path.Path;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
 
-  // Relay-signed text must not name a file directly; a digest is also a fixed, safe length.
+  // Keep keys bounded and match the digests used by pre-upgrade marker files.
   // Untraced: it runs twice per proof inside the health and mint spans.
   const replayMarkerName = Effect.fnUntraced(function* (prefix: string, value: string) {
     const hash = yield* digest.digest(Digest.sha256, stringToBytes(value)).pipe(Effect.orDie);
@@ -1706,13 +1679,12 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       }
       const proof = proofOption.value;
 
-      const jtiSecretName = yield* replayMarkerName(CLOUD_HEALTH_JTI_PREFIX, proof.jti);
-      const nonceSecretName = yield* replayMarkerName(CLOUD_HEALTH_NONCE_PREFIX, proof.nonce);
-      const consumedReplayGuards = yield* consumeCloudReplayGuards({
-        secrets,
-        names: [jtiSecretName, nonceSecretName],
-        value: stringToBytes(DateTime.formatIso(now)),
-      });
+      const consumedReplayGuards = yield* replayMarkers
+        .consume([
+          yield* replayMarkerName(prefixes.healthJti, proof.jti),
+          yield* replayMarkerName(prefixes.healthNonce, proof.nonce),
+        ])
+        .pipe(Effect.catch(internalError("answer-health")));
       if (!consumedReplayGuards) {
         return yield* new CloudLinkProofReplayedError({ request: "health" });
       }
@@ -1803,13 +1775,12 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
       }
       const proof = proofOption.value;
 
-      const jtiSecretName = yield* replayMarkerName(CLOUD_MINT_JTI_PREFIX, proof.jti);
-      const nonceSecretName = yield* replayMarkerName(CLOUD_MINT_NONCE_PREFIX, proof.nonce);
-      const consumedReplayGuards = yield* consumeCloudReplayGuards({
-        secrets,
-        names: [jtiSecretName, nonceSecretName],
-        value: stringToBytes(DateTime.formatIso(now)),
-      });
+      const consumedReplayGuards = yield* replayMarkers
+        .consume([
+          yield* replayMarkerName(prefixes.mintJti, proof.jti),
+          yield* replayMarkerName(prefixes.mintNonce, proof.nonce),
+        ])
+        .pipe(Effect.catch(internalError("issue-credential")));
       if (!consumedReplayGuards) {
         return yield* new CloudLinkProofReplayedError({ request: "mint" });
       }

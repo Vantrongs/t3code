@@ -29,6 +29,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
+import * as ReplayMarkerStore from "./ReplayMarkerStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as AuthHttp from "./http.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -81,10 +82,7 @@ const postJson = (path: string, body: unknown, headers?: Readonly<Record<string,
 it.effect("sets the selected browser session cookies through the HTTP route", () =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
-    const secretStore = yield* ServerSecretStore.ServerSecretStore;
-    const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
-      Context.add(ServerSecretStore.ServerSecretStore, secretStore),
-    );
+    const requestContext = Context.make(SecureRandom.SecureRandom, random);
     return yield* Effect.acquireUseRelease(
       Effect.sync(
         () =>
@@ -179,32 +177,16 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
       ([environmentA, environmentB]) =>
         Effect.promise(() => Promise.all([environmentA.dispose(), environmentB.dispose()])),
     );
-  }).pipe(
-    Effect.provide(
-      ServerSecretStore.layer.pipe(
-        Layer.provide(layerConfig),
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      ),
-    ),
-  ),
+  }).pipe(Effect.provide(NodeCrypto.layer)),
 );
 
 // The web handler runs on its own runtime, so proofs need wall-clock time.
 it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
   Effect.gen(function* () {
-    const random = yield* SecureRandom.SecureRandom;
-    const baseSecretStore = yield* ServerSecretStore.ServerSecretStore;
-    const written: Array<string> = [];
-    const recordingSecretStore = ServerSecretStore.ServerSecretStore.of({
-      ...baseSecretStore,
-      create: (name, value) =>
-        Effect.sync(() => void written.push(name)).pipe(
-          Effect.andThen(baseSecretStore.create(name, value)),
-        ),
+    const requestContext = Context.make(ReplayMarkerStore.ReplayMarkerStore, {
+      consume: () => Effect.die("Unexpected replay marker write"),
+      prune: Effect.void,
     });
-    const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
-      Context.add(ServerSecretStore.ServerSecretStore, recordingSecretStore),
-    );
     const url = "http://127.0.0.1/oauth/token";
     const key = makeDpopKey();
     const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
@@ -243,18 +225,10 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
           );
           expect(badProof.status).toBe(401);
           expect(badProof.headers.get("www-authenticate")).toBe("DPoP");
-          expect(written).toEqual([]);
         }),
       (environment) => Effect.promise(() => environment.dispose()),
     );
-  }).pipe(
-    Effect.provide(
-      ServerSecretStore.layer.pipe(
-        Layer.provide(layerConfig),
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      ),
-    ),
-  ),
+  }),
 );
 
 it.effect("reports expired and revoked sessions on 401 without revealing unverified tokens", () =>
@@ -262,7 +236,6 @@ it.effect("reports expired and revoked sessions on 401 without revealing unverif
     const services = yield* Layer.build(
       HttpRouter.serve(layerRoutes, { disableListenLog: true, disableLogger: true }).pipe(
         Layer.provideMerge(layerEnvironmentAuth),
-        Layer.provide(ServerSecretStore.layer.pipe(Layer.provide(layerConfig))),
         Layer.provideMerge(NodeHttpServer.layerTest),
       ),
     );

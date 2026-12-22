@@ -46,6 +46,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
+import * as ReplayMarkerStore from "./ReplayMarkerStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
@@ -874,7 +875,7 @@ export const make = Effect.gen(function* () {
   const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
   const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
   const sessions = yield* SessionStore.SessionStore;
-  const secretStore = yield* ServerSecretStore.ServerSecretStore;
+  const replayMarkers = yield* ReplayMarkerStore.ReplayMarkerStore;
   const digest = yield* Digest.Digest;
   const descriptor = yield* policy.getDescriptor();
   const config = yield* ServerConfig.ServerConfig;
@@ -966,7 +967,7 @@ export const make = Effect.gen(function* () {
             expectedThumbprint: session.proofKeyThumbprint,
             expectedAccessToken: dpopToken,
           }).pipe(
-            Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
+            Effect.provideService(ReplayMarkerStore.ReplayMarkerStore, replayMarkers),
             Effect.provideService(Digest.Digest, digest),
             Effect.as(session),
           );
@@ -1684,7 +1685,7 @@ export const make = Effect.gen(function* () {
               expectedThumbprint: session.proofKeyThumbprint,
               expectedAccessToken: websocketTicket,
             }).pipe(
-              Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
+              Effect.provideService(ReplayMarkerStore.ReplayMarkerStore, replayMarkers),
               Effect.provideService(Digest.Digest, digest),
             );
           }
@@ -1932,6 +1933,7 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 });
 
 export const layer = Layer.effect(EnvironmentAuth, make).pipe(
+  Layer.provideMerge(ReplayMarkerStore.layer),
   Layer.provideMerge(PairingGrantStore.layer),
   Layer.provideMerge(SessionStore.layer),
   Layer.provideMerge(EnvironmentAuthPolicy.layer),

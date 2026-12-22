@@ -16,10 +16,9 @@ import {
   ServerAuthInvalidCredentialError,
   type ServerAuthInternalError,
 } from "./EnvironmentAuth.ts";
-import * as ServerSecretStore from "./ServerSecretStore.ts";
+import * as ReplayMarkerStore from "./ReplayMarkerStore.ts";
+import { prefixes } from "./replayMarkers.ts";
 import { requestUrl } from "../requestUrl.ts";
-
-export const DPOP_REPLAY_MARKER_PREFIX = "dpop-proof-";
 
 const mapDpopFailureReason = (code: DpopVerificationFailureCodeType): DpopFailureReason => {
   switch (code) {
@@ -39,19 +38,6 @@ const mapDpopFailureReason = (code: DpopVerificationFailureCodeType): DpopFailur
       return "invalid_proof";
   }
 };
-
-const mapDpopReplayStoreError = (
-  error: ServerSecretStore.SecretStoreError,
-): ServerAuthInvalidCredentialError | ServerAuthInternalError =>
-  ServerSecretStore.isSecretAlreadyExistsError(error)
-    ? new ServerAuthInvalidCredentialError({
-        diagnostic: "DPoP proof replayed.",
-        dpopFailureReason: "replay",
-        cause: error,
-      })
-    : new ServerAuthDpopReplayStateRecordError({
-        cause: error,
-      });
 
 /** Checks a proof without recording it; `consume` records its jti so it cannot be replayed. */
 export const checkRequestDpopProof = Effect.fn("dpop.checkRequestDpopProof")(function* (input: {
@@ -86,7 +72,7 @@ export const checkRequestDpopProof = Effect.fn("dpop.checkRequestDpopProof")(fun
       dpopFailureReason: mapDpopFailureReason(result.code),
     });
   }
-  const secretStore = yield* ServerSecretStore.ServerSecretStore;
+  const replayMarkers = yield* ReplayMarkerStore.ReplayMarkerStore;
   const digest = yield* Digest.Digest;
   const consume: Effect.Effect<void, ServerAuthInvalidCredentialError | ServerAuthInternalError> =
     Effect.gen(function* () {
@@ -101,31 +87,16 @@ export const checkRequestDpopProof = Effect.fn("dpop.checkRequestDpopProof")(fun
               }),
           ),
         );
-      yield* secretStore
-        .create(
-          `${DPOP_REPLAY_MARKER_PREFIX}${replayKey}`,
-          new TextEncoder().encode(
-            [
-              `thumbprint=${result.thumbprint}`,
-              `jti=${result.jti}`,
-              `iat=${result.iat}`,
-              `consumedAt=${DateTime.formatIso(now)}`,
-            ].join("\n"),
-          ),
-        )
-        .pipe(
-          Effect.catchIf(ServerSecretStore.isSecretStoreError, (error) =>
-            Effect.gen(function* () {
-              const mapped = mapDpopReplayStoreError(error);
-              if (mapped._tag === "ServerAuthInvalidCredentialError") {
-                yield* Effect.annotateCurrentSpan({
-                  "environment.dpop.failure_code": mapped.dpopFailureReason,
-                });
-              }
-              return yield* mapped;
-            }),
-          ),
-        );
+      const fresh = yield* replayMarkers
+        .consume([`${prefixes.dpop}${replayKey}`])
+        .pipe(Effect.mapError((cause) => new ServerAuthDpopReplayStateRecordError({ cause })));
+      if (!fresh) {
+        yield* Effect.annotateCurrentSpan("environment.dpop.failure_code", "replay");
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic: "DPoP proof replayed.",
+          dpopFailureReason: "replay",
+        });
+      }
     });
   return { thumbprint: result.thumbprint, consume };
 });

@@ -1,11 +1,14 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's Crypto has no generateKeyPairSync.
 import * as NodeCrypto from "node:crypto";
 import { EnvironmentId } from "@t3tools/contracts";
-import { RELAY_MINT_REQUEST_TYP, signRelayJwt } from "@t3tools/shared/relayJwt";
+import {
+  RELAY_HEALTH_REQUEST_TYP,
+  RELAY_MINT_REQUEST_TYP,
+  signRelayJwt,
+} from "@t3tools/shared/relayJwt";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -117,12 +120,12 @@ const withService = <A, E>(
   },
   body: (input: {
     readonly preferences: { readonly update: CloudLink.CloudLink["Service"]["updatePreferences"] };
+    readonly answerHealthRequest: CloudLink.CloudLink["Service"]["answerHealthRequest"];
     readonly mintCredential: CloudLink.CloudLink["Service"]["mintCredential"];
     readonly unlink: CloudLink.CloudLink["Service"]["unlink"];
     readonly applyRelayConfig: CloudLink.CloudLink["Service"]["applyRelayConfig"];
     readonly linkFromHostRequest: CloudLink.CloudLink["Service"]["linkFromHostRequest"];
     readonly secrets: ServerSecretStore.ServerSecretStore["Service"];
-    readonly listSecretNames: () => Effect.Effect<ReadonlyArray<string>>;
     readonly relayCalls: Array<boolean>;
     readonly awarenessLinkForgets: Array<true>;
     readonly connectCredentialRequests: Array<
@@ -188,7 +191,7 @@ const withService = <A, E>(
         });
       }),
     ).pipe(
-      Layer.provide(
+      Layer.provideMerge(
         EnvironmentAuth.layer.pipe(Layer.provide(layerSecrets), Layer.provide(layerBase)),
       ),
     );
@@ -246,21 +249,14 @@ const withService = <A, E>(
     return yield* Effect.gen(function* () {
       const link = yield* CloudLink.CloudLink;
       const secrets = yield* ServerSecretStore.ServerSecretStore;
-      const fs = yield* FileSystem.FileSystem;
-      const config = yield* ServerConfig.ServerConfig;
-      const listSecretNames = () =>
-        fs.readDirectory(config.secretsDir).pipe(
-          Effect.map((entries) => entries.map((entry) => entry.replace(/\.bin$/, ""))),
-          Effect.orElseSucceed(() => []),
-        );
       return yield* body({
         preferences: { update: link.updatePreferences },
+        answerHealthRequest: link.answerHealthRequest,
         mintCredential: link.mintCredential,
         unlink: link.unlink,
         applyRelayConfig: link.applyRelayConfig,
         linkFromHostRequest: link.linkFromHostRequest,
         secrets,
-        listSecretNames,
         relayCalls,
         awarenessLinkForgets,
         connectCredentialRequests,
@@ -307,35 +303,60 @@ it.effect("keeps both settings unchanged when the relay refuses the hold change"
 );
 
 it.effect("mints a T3 Connect credential under the host's device approval setting", () =>
-  withService({}, ({ mintCredential, connectCredentialRequests, listSecretNames }) =>
+  withService({}, ({ answerHealthRequest, mintCredential, connectCredentialRequests }) =>
     Effect.gen(function* () {
-      const before = new Set(yield* listSecretNames());
-      const proof = yield* signRelayJwt({
+      const claims = {
+        iss: "https://relay.test",
+        aud: "t3-env:environment-1",
+        sub: "cloud-user-1",
+        iat: 0,
+        exp: 60,
+        environmentId: "environment-1",
+      };
+      const jti = "../mint-jti-1".padEnd(300, "x");
+      const health = yield* signRelayJwt({
         privateKey: cloudMintKeys.privateKey,
-        typ: RELAY_MINT_REQUEST_TYP,
-        payload: {
-          iss: "https://relay.test",
-          aud: "t3-env:environment-1",
-          sub: "cloud-user-1",
-          // Longer than a file name can be, and not one: the marker is named by a digest.
-          jti: "../mint-jti-1".padEnd(300, "x"),
-          iat: 0,
-          exp: 60,
-          environmentId: "environment-1",
-          clientProofKeyThumbprint: "client-jkt",
-          cnf: { jkt: "client-jkt" },
-          nonce: "mint-nonce-1",
-          scope: ["environment:connect"],
-        },
+        typ: RELAY_HEALTH_REQUEST_TYP,
+        payload: { ...claims, jti, nonce: "nonce-1", scope: ["environment:status"] },
       }).pipe(Effect.provide(NodePlatformCrypto.layerSignature));
-      yield* mintCredential({ proof });
+      yield* answerHealthRequest({ proof: health });
+      assert.equal(
+        (yield* answerHealthRequest({ proof: health }).pipe(Effect.flip))._tag,
+        "CloudLinkProofReplayedError",
+      );
+
+      const mint = (jti: string, nonce: string) =>
+        signRelayJwt({
+          privateKey: cloudMintKeys.privateKey,
+          typ: RELAY_MINT_REQUEST_TYP,
+          payload: {
+            ...claims,
+            jti,
+            nonce,
+            clientProofKeyThumbprint: "client-jkt",
+            cnf: { jkt: "client-jkt" },
+            scope: ["environment:connect"],
+          },
+        }).pipe(
+          Effect.provide(NodePlatformCrypto.layerSignature),
+          Effect.flatMap((proof) => mintCredential({ proof })),
+        );
+      yield* mint(jti, "nonce-1");
+      // Each rejected mixed pair must also consume its fresh identifier.
+      for (const [id, nonce] of [
+        [jti, "nonce-1"],
+        [jti, "nonce-2"],
+        ["jti-2", "nonce-2"],
+        ["jti-2", "nonce-3"],
+      ] as const) {
+        assert.equal(
+          (yield* mint(id, nonce).pipe(Effect.flip))._tag,
+          "CloudLinkProofReplayedError",
+        );
+      }
       assert.deepEqual(connectCredentialRequests, [
         { proofKeyThumbprint: "client-jkt", requireApproval: false },
       ]);
-      const markers = (yield* listSecretNames()).filter((name) => !before.has(name)).toSorted();
-      assert.lengthOf(markers, 2);
-      assert.match(markers[0]!, /^cloud-mint-jti-[0-9a-f]{64}$/);
-      assert.match(markers[1]!, /^cloud-mint-nonce-[0-9a-f]{64}$/);
     }),
   ),
 );
