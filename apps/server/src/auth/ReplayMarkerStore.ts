@@ -8,17 +8,14 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
-import { forkParked } from "../serverActivation.ts";
-import { migrateLegacyMarkers } from "./replayMarkers.ts";
 
 export class ReplayMarkerStoreError extends Schema.TaggedError<ReplayMarkerStoreError>()(
   "ReplayMarkerStoreError",
   {
-    operation: Schema.Literals(["open", "consume", "prune"]),
+    operation: Schema.Literals(["open", "consume", "checkpoint", "prune"]),
     cause: Schema.Defect(),
   },
 ) {
@@ -31,6 +28,7 @@ export class ReplayMarkerStore extends Context.Service<
   ReplayMarkerStore,
   {
     readonly consume: (keys: readonly string[]) => Effect.Effect<boolean, ReplayMarkerStoreError>;
+    readonly checkpoint: Effect.Effect<void, ReplayMarkerStoreError>;
     readonly prune: Effect.Effect<void, ReplayMarkerStoreError>;
   }
 >()("t3/auth/ReplayMarkerStore") {}
@@ -60,12 +58,14 @@ const make = Effect.gen(function* () {
   if ((yield* HostProcess.Platform) !== "win32") yield* fs.chmod(filename, 0o600);
   const { insert, remove } = yield* Effect.try({
     try: () => {
+      // NORMAL survives process restarts. An OS crash or power loss can roll back writes since the last checkpoint.
       db.exec(`
         PRAGMA busy_timeout = 5000;
         PRAGMA page_size = ${pageBytes};
         PRAGMA journal_mode = WAL;
         PRAGMA wal_autocheckpoint = ${journalBytes / pageBytes};
         PRAGMA synchronous = NORMAL;
+        PRAGMA checkpoint_fullfsync = ON;
         PRAGMA journal_size_limit = ${journalBytes};
         CREATE TABLE IF NOT EXISTS replay_markers (
           marker_key TEXT PRIMARY KEY,
@@ -100,22 +100,16 @@ const make = Effect.gen(function* () {
     });
     yield* Effect.annotateCurrentSpan("replay_markers.removed", Number(result.changes));
   });
-  yield* forkParked(yield* migrateLegacyMarkers(consume));
-  return ReplayMarkerStore.of({ consume, prune: prune() });
+  const checkpoint = Effect.try({
+    try: () => {
+      const result = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+      if (result?.busy !== 0 || result.log !== 0) {
+        throw new Error("Replay marker WAL checkpoint did not complete.");
+      }
+    },
+    catch: (cause) => new ReplayMarkerStoreError({ operation: "checkpoint", cause }),
+  });
+  return ReplayMarkerStore.of({ consume, checkpoint, prune: prune() });
 });
 
 export const layer = Layer.effect(ReplayMarkerStore, make);
-
-export const layerPrune = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const store = yield* ReplayMarkerStore;
-    yield* forkParked(
-      store.prune.pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("Failed to prune expired replay markers", { cause }),
-        ),
-        Effect.repeat(Schedule.spaced(Duration.hours(1))),
-      ),
-    );
-  }),
-);

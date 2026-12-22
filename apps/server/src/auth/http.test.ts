@@ -57,19 +57,31 @@ const layerEnvironmentAuth = EnvironmentAuth.layer.pipe(
   Layer.provide(ServerEnvironment.layerIdentity),
   Layer.provide(layerConfig),
 );
-const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
-  Layer.provide(AuthHttp.layer),
-  Layer.provide(AuthHttp.layerAuthenticatedAuth),
-  Layer.provideMerge(layerEnvironmentAuth),
-  Layer.provide(layerConfig),
-  Layer.provideMerge(
-    HttpPlatform.layer.pipe(
-      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      Layer.provideMerge(Etag.layerWeak),
+const makeLayerRoutes = (consume?: ReplayMarkerStore.ReplayMarkerStore["Service"]["consume"]) =>
+  HttpApiBuilder.layer(AuthTestApi).pipe(
+    Layer.provide(
+      consume
+        ? AuthHttp.layer.pipe(
+            Layer.updateService(ReplayMarkerStore.ReplayMarkerStore, (store) => ({
+              ...store,
+              consume,
+            })),
+          )
+        : AuthHttp.layer,
     ),
-  ),
-  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-);
+    Layer.provide(AuthHttp.layerAuthenticatedAuth),
+    Layer.provideMerge(layerEnvironmentAuth),
+    Layer.provide(layerConfig),
+    Layer.provideMerge(
+      HttpPlatform.layer.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(Etag.layerWeak),
+      ),
+    ),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+const layerRoutes = makeLayerRoutes();
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const postJson = (path: string, body: unknown, headers?: Readonly<Record<string, string>>) =>
@@ -183,10 +195,7 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
 // The web handler runs on its own runtime, so proofs need wall-clock time.
 it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
   Effect.gen(function* () {
-    const requestContext = Context.make(ReplayMarkerStore.ReplayMarkerStore, {
-      consume: () => Effect.die("Unexpected replay marker write"),
-      prune: Effect.void,
-    });
+    const routes = makeLayerRoutes(() => Effect.die("Unexpected replay marker write"));
     const url = "http://127.0.0.1/oauth/token";
     const key = makeDpopKey();
     const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
@@ -202,27 +211,22 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
         }),
       });
     return yield* Effect.acquireUseRelease(
-      Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
+      Effect.sync(() => HttpRouter.toWebHandler(routes, { disableLogger: true })),
       (environment) =>
         Effect.promise(async () => {
           const unknownToken = await environment.handler(
             tokenRequest("not-a-pairing-token", key.sign({ method: "POST", url, token: "", iat })),
-            requestContext,
           );
           expect(unknownToken.status).toBe(401);
           expect(await unknownToken.json()).not.toHaveProperty("dpopFailureReason");
 
           const accepted = await environment.handler(
             tokenRequest(DEV_TOKEN, key.sign({ method: "POST", url, token: "", iat })),
-            requestContext,
           );
           expect(accepted.status).toBe(200);
           expect(await accepted.json()).toMatchObject({ token_type: "DPoP" });
 
-          const badProof = await environment.handler(
-            tokenRequest(DEV_TOKEN, "not-a-proof"),
-            requestContext,
-          );
+          const badProof = await environment.handler(tokenRequest(DEV_TOKEN, "not-a-proof"));
           expect(badProof.status).toBe(401);
           expect(badProof.headers.get("www-authenticate")).toBe("DPoP");
         }),

@@ -33,11 +33,14 @@ it.effect("shares consumption between handles and retains it across restart unti
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     assert.deepEqual(yield* fs.readDirectory(secretsDir), ["replay-markers.sqlite"]);
-    if ((yield* HostProcess.Platform) !== "win32") {
-      const file = yield* fs.stat(path.join(secretsDir, "replay-markers.sqlite"));
-      assert.equal(file.mode & 0o777, 0o600);
-    }
     const reopened = yield* openStore;
+    if ((yield* HostProcess.Platform) !== "win32") {
+      assert.equal((yield* fs.stat(secretsDir)).mode & 0o777, 0o700);
+      for (const suffix of ["", "-wal", "-shm"]) {
+        const file = yield* fs.stat(path.join(secretsDir, `replay-markers.sqlite${suffix}`));
+        assert.equal(file.mode & 0o777, 0o600);
+      }
+    }
     yield* TestClock.adjust("1 minute");
     assert.isTrue(yield* reopened.consume(["recent"]));
     yield* reopened.prune;
